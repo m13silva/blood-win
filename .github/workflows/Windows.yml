@@ -1,0 +1,350 @@
+name: Build Blood for older CPUs (Windows x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Rama, tag o commit de anomalyco/blood"
+        required: false
+        type: string
+        default: "dev"
+      cpu:
+        description: "Valor de BLOOD_CPU (x86-64-v2 = hasta SSE4.2; generic = x86-64 basico)"
+        required: false
+        type: string
+        default: "x86-64-v2"
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_REPO: anomalyco/blood
+  BLOOD_CPU: ${{ inputs.cpu }}
+  LLVM_VERSION: "21.1.8"
+  LLVM_WIN64_ARCHIVE: "clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
+
+jobs:
+  emit-ir:
+    name: Emitir IR de Windows (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      # apps/ se excluye igual que en el workflow original: la semilla fijada carga como
+      # maximo 64 paquetes.
+      - name: Clonar anomalyco/blood
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ env.BLOOD_REPO }}
+          ref: ${{ inputs.ref }}
+          path: blood
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/apps/
+
+      - name: Descargar y verificar la semilla de Linux
+        working-directory: blood
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG=$(jq -er '.tag' .github/release/seed.json)
+          VER="${TAG#v}"
+          mkdir -p "$RUNNER_TEMP/seed"
+          if gh release download "$TAG" -R "$BLOOD_REPO" -p "blood-${VER}-linux-x86_64.tar.gz" -p "SHA256SUMS.txt" -D "$RUNNER_TEMP/seed" 2>/dev/null; then
+            (cd "$RUNNER_TEMP/seed" && grep -F "  blood-${VER}-linux-x86_64.tar.gz" SHA256SUMS.txt | sha256sum -c -)
+            rm -rf "$RUNNER_TEMP/seed/std-store"
+            tar -xzf "$RUNNER_TEMP/seed/blood-${VER}-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/seed"
+            if [ -d "$RUNNER_TEMP/seed/std-store" ] && [ ! -L "$RUNNER_TEMP/seed/std-store" ]; then
+              chmod -R u+rwX "$RUNNER_TEMP/seed/std-store"
+            fi
+            SEED_BIN="$(find "$RUNNER_TEMP/seed" -type f -name blood | awk 'NR == 1')"
+          else
+            gh release download "$TAG" -R "$BLOOD_REPO" -p "blood-${TAG}-linux-x86_64" -p "SHA256SUMS.txt" -D "$RUNNER_TEMP/seed"
+            (cd "$RUNNER_TEMP/seed" && grep -F "  blood-${TAG}-linux-x86_64" SHA256SUMS.txt | sha256sum -c -)
+            SEED_BIN="$RUNNER_TEMP/seed/blood-${TAG}-linux-x86_64"
+          fi
+          chmod +x "$SEED_BIN"
+          echo "SEED_BIN=$SEED_BIN" >> "$GITHUB_ENV"
+          "$SEED_BIN" --version
+
+      - name: La semilla compila el compilador de este commit (etapa 1)
+        working-directory: blood
+        run: |
+          set -euo pipefail
+          unset BLOOD_DB B2_DB B2_STD_STORE || true
+          rm -rf "$RUNNER_TEMP/stage1-store"
+          sh tools/stage-bootstrap-ws.sh "$RUNNER_TEMP/bootstrap-ws"
+          (cd "$RUNNER_TEMP/bootstrap-ws" && BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0 "$SEED_BIN" --db "$RUNNER_TEMP/stage1-store" build blood.drive.main -o "$RUNNER_TEMP/blood-stage1")
+          "$RUNNER_TEMP/blood-stage1" --version
+
+      - name: Emitir el IR de Windows con BLOOD_CPU
+        working-directory: blood
+        run: |
+          set -euo pipefail
+          unset BLOOD_QUERY_V2 B2_QUERY_V2 BLOOD_DB B2_DB B2_STD_STORE || true
+          export BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0
+          echo "BLOOD_CPU=$BLOOD_CPU"
+          S1="$RUNNER_TEMP/blood-stage1"
+          WS="$RUNNER_TEMP/bootstrap-ws"
+          DB="$RUNNER_TEMP/k2-emit-store"
+          rm -rf "$DB" "$RUNNER_TEMP/win-ir"
+          mkdir -p "$RUNNER_TEMP/win-ir/blood"
+          (cd "$WS" && "$S1" --db "$DB" build --emit-ir --target x86_64-pc-windows-msvc blood.drive.main -o "$RUNNER_TEMP/win-ir/blood")
+          d="$RUNNER_TEMP/win-ir/blood"
+          test -f "$d/MANIFEST.txt"
+          test -f "$d/bootstrap.ps1"
+          grep -qx 'target: x86_64-pc-windows-msvc' "$d/MANIFEST.txt"
+
+      # Falla pronto si el IR sigue pidiendo el CPU con AVX2, para no esperar al final.
+      - name: Comprobar que el IR no pide AVX2 por defecto
+        run: |
+          d="$RUNNER_TEMP/win-ir/blood"
+          echo "--- lineas cflags del manifest ---"
+          grep -n 'cflags' "$d/MANIFEST.txt" || true
+          if grep -n 'march=x86-64-v3' "$d/MANIFEST.txt"; then
+            echo "::error::el manifest sigue pidiendo -march=x86-64-v3; BLOOD_CPU no llego al emisor"
+            exit 1
+          fi
+          if grep -l 'target-cpu"="x86-64-v3"' "$d"/*.ll | head -n 3 | grep -q .; then
+            echo "::error::hay funciones del IR con target-cpu x86-64-v3"
+            exit 1
+          fi
+          if grep -l 'target-cpu"="haswell"' "$d"/*.ll | head -n 3 | grep -q .; then
+            echo "::error::hay funciones del IR con target-cpu haswell"
+            exit 1
+          fi
+          echo "Sin target-cpu x86-64-v3 ni haswell en los .ll"
+
+      - name: Subir IR
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: win-ir
+          path: ${{ runner.temp }}/win-ir
+          retention-days: 1
+
+      # El espacio de trabajo de arranque se prepara aqui en Linux y se sube ya hecho.
+      - name: Subir el espacio de trabajo de arranque
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bootstrap-ws
+          path: ${{ runner.temp }}/bootstrap-ws
+          retention-days: 1
+
+  windows-build:
+    name: Enlazar B0 y compilar el compilador (windows-2025)
+    needs: emit-ir
+    runs-on: windows-2025
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Localizar MSVC y el SDK de Windows
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          $beforePath = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
+          foreach ($p in ($env:PATH -split ';')) {
+            if ($p -and -not $beforeSet.Contains($p)) {
+              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+
+      - name: Cache de LLVM
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: C:\blood-ci-tools\llvm-${{ env.LLVM_VERSION }}
+          key: win-llvm-${{ env.LLVM_VERSION }}-x64-v1
+
+      - name: Instalar LLVM si no esta en cache
+        run: |
+          $llvmRoot = "C:\blood-ci-tools\llvm-$($env:LLVM_VERSION)"
+          $llvmBin = Join-Path $llvmRoot "bin"
+          if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "clang.exe"))) {
+            New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+            $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_WIN64_ARCHIVE
+            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/$($env:LLVM_WIN64_ARCHIVE)"
+            curl.exe -fsSL --retry 3 --retry-delay 5 -o $archive $url
+            if ($LASTEXITCODE -ne 0) { throw "No se pudo descargar LLVM ($LASTEXITCODE)" }
+            tar.exe -xf $archive --strip-components=1 -C $llvmRoot
+            if ($LASTEXITCODE -ne 0) { throw "No se pudo extraer LLVM ($LASTEXITCODE)" }
+            Remove-Item -LiteralPath $archive -Force
+          }
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_LLVM_DLL=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BLOOD_LIBLLVM=$(Join-Path $llvmBin 'LLVM-C.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Bajar IR
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: win-ir
+          path: ${{ runner.temp }}/win-ir
+
+      - name: Bajar el espacio de trabajo de arranque
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bootstrap-ws
+          path: ${{ runner.temp }}/bootstrap-ws
+
+      - name: Enlazar B0, arrancar etapas 1 y 2, construir std-store
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "BLOOD_CPU=$($env:BLOOD_CPU)"
+          $winLibs = @(
+            "kernel32.lib", "synchronization.lib", "bcrypt.lib", "ws2_32.lib",
+            "legacy_stdio_definitions.lib", "msvcrt.lib", "ucrt.lib", "vcruntime.lib"
+          )
+
+          function Build-WinExeFromIr {
+            param([string]$IrDir, [string]$OutExe)
+            $objDir = "$IrDir-obj"
+            if (Test-Path -LiteralPath $objDir) { Remove-Item -LiteralPath $objDir -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $objDir | Out-Null
+            $manifestPath = Join-Path $IrDir "MANIFEST.txt"
+            $manifestLines = @(Get-Content -LiteralPath $manifestPath)
+
+            $llPaths = @()
+            foreach ($line in $manifestLines) {
+              if ($line -match '^([0-9]{4}-[^ ]+\.ll) [0-9]') { $llPaths += (Join-Path $IrDir $Matches[1]) }
+            }
+            if ($llPaths.Count -eq 0) {
+              $llPaths = @(Get-ChildItem -LiteralPath $IrDir -Filter "*.ll" | Sort-Object Name | ForEach-Object { $_.FullName })
+            }
+            if ($llPaths.Count -eq 0) { throw "No hay .ll en $IrDir" }
+
+            # Sin -march: el CPU lo dicen los atributos del IR (generados con BLOOD_CPU).
+            $llPaths | ForEach-Object -Parallel {
+              $base = [System.IO.Path]::GetFileNameWithoutExtension($_)
+              $obj = Join-Path $using:objDir ($base + ".obj")
+              & clang.exe -c -O2 -Wno-override-module -fms-runtime-lib=dll --target=x86_64-pc-windows-msvc $_ -o $obj
+              if ($LASTEXITCODE -ne 0) { throw "clang fallo en $_ ($LASTEXITCODE)" }
+            } -ThrottleLimit ([Environment]::ProcessorCount)
+
+            $nativeSrcs = @()
+            foreach ($line in $manifestLines) {
+              if ($line -match '^native-src: ([^ ]+) [0-9]') { $nativeSrcs += $Matches[1] }
+            }
+            if ($nativeSrcs.Count -gt 0) {
+              $nativeCflagsLine = ($manifestLines | Where-Object { $_ -like 'native-cflags: *' } | Select-Object -First 1)
+              $raw = @()
+              if ($nativeCflagsLine) { $raw = @($nativeCflagsLine.Substring(15).Trim() -split '\s+' | Where-Object { $_ -ne '' }) }
+              if ($raw.Count -eq 0) { $raw = @("-O3", "-fms-runtime-lib=dll", "--target=x86_64-pc-windows-msvc") }
+              if (-not ($raw -contains "-fms-runtime-lib=dll")) { $raw += "-fms-runtime-lib=dll" }
+              if (-not ($raw | Where-Object { $_ -like '--target=*' })) { $raw += "--target=x86_64-pc-windows-msvc" }
+              $nativeCflags = @()
+              for ($i = 0; $i -lt $raw.Count; $i++) {
+                $tok = $raw[$i]
+                if ($tok -eq "-I" -and ($i + 1) -lt $raw.Count) {
+                  $i++
+                  $inc = $raw[$i]
+                  if (-not [System.IO.Path]::IsPathRooted($inc)) { $inc = Join-Path $IrDir ($inc.Replace('/', '\')) }
+                  $nativeCflags += "-I"; $nativeCflags += $inc
+                } elseif ($tok.StartsWith("-I") -and $tok.Length -gt 2) {
+                  $inc = $tok.Substring(2)
+                  if (-not [System.IO.Path]::IsPathRooted($inc)) { $inc = Join-Path $IrDir ($inc.Replace('/', '\')) }
+                  $nativeCflags += ("-I" + $inc)
+                } else { $nativeCflags += $tok }
+              }
+              Write-Host ("native cflags: " + ($nativeCflags -join " "))
+              $nativeSrcs | ForEach-Object -Parallel {
+                $rel = $_
+                $srcPath = Join-Path $using:IrDir ($rel.Replace('/', '\'))
+                if (-not (Test-Path -LiteralPath $srcPath)) { throw "Falta la fuente nativa: $srcPath" }
+                $cname = ($rel -replace '[/\\:]', '_')
+                $obj = Join-Path $using:objDir ("native_" + $cname + ".obj")
+                $flags = @($using:nativeCflags)
+                & clang.exe -c @flags $srcPath -o $obj
+                if ($LASTEXITCODE -ne 0) { throw "clang fallo en la fuente nativa $rel ($LASTEXITCODE)" }
+              } -ThrottleLimit ([Environment]::ProcessorCount)
+            }
+
+            $objs = @(Get-ChildItem -LiteralPath $objDir -Filter "*.obj" | Sort-Object Name | ForEach-Object { $_.FullName })
+            $resFiles = @(Get-ChildItem -LiteralPath $IrDir -Filter "*.res" -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { $_.FullName })
+            $linkInputs = @($objs + $resFiles)
+            $rsp = Join-Path $objDir "link.rsp"
+            $rspLines = @($linkInputs | ForEach-Object { '"' + ($_.Replace('\', '/').Replace('"', '\"')) + '"' })
+            [System.IO.File]::WriteAllText($rsp, (($rspLines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+            & lld-link.exe /NOLOGO /Brepro /SUBSYSTEM:CONSOLE /STACK:8388608 /NODEFAULTLIB:libcmt `
+              /OPT:REF /OPT:SAFEICF /DEBUG:NONE "/OUT:$OutExe" "@$rsp" @winLibs
+            if ($LASTEXITCODE -ne 0) { throw "lld-link fallo para $OutExe ($LASTEXITCODE)" }
+          }
+
+          $b0Dir = Join-Path $env:RUNNER_TEMP "cold-b0"
+          New-Item -ItemType Directory -Force -Path $b0Dir | Out-Null
+          $b0 = Join-Path $b0Dir "blood-b0.exe"
+          Build-WinExeFromIr -IrDir (Join-Path $env:RUNNER_TEMP "win-ir\blood") -OutExe $b0
+          $b0Ver = (& $b0 --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "blood-b0.exe --version fallo ($LASTEXITCODE)" }
+          Write-Host "B0: $b0Ver"
+
+          foreach ($v in @("BLOOD_DB", "BLOOD_QUERY_V2", "FORCE_COLOR", "CLICOLOR_FORCE")) {
+            Remove-Item -LiteralPath "Env:$v" -ErrorAction SilentlyContinue
+          }
+          $env:BLOOD_STD_STORE = "0"
+          $env:BLOOD_OBJ_CACHE = "0"
+          $env:NO_COLOR = "1"
+
+          $bootWs = Join-Path $env:RUNNER_TEMP "bootstrap-ws"
+          $bootDir = Join-Path $env:RUNNER_TEMP "boot"
+          New-Item -ItemType Directory -Force -Path $bootDir | Out-Null
+
+          function Invoke-Stage {
+            param([string]$Label, [string]$Compiler, [string]$Store, [string]$OutExe)
+            if (Test-Path -LiteralPath $Store) { Remove-Item -LiteralPath $Store -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path (Split-Path $OutExe -Parent) | Out-Null
+            Write-Host "=== $Label : $Compiler -> $OutExe ==="
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            Push-Location -LiteralPath $bootWs
+            try {
+              & $Compiler --db $Store build blood.drive.main --target x86_64-pc-windows-msvc -o $OutExe
+              $rc = $LASTEXITCODE
+            } finally { Pop-Location }
+            Write-Host "=== $Label termino en $([math]::Round($sw.Elapsed.TotalSeconds, 1)) s ==="
+            if ($rc -ne 0) { throw "$Label fallo ($rc)" }
+            if (-not (Test-Path -LiteralPath $OutExe -PathType Leaf)) { throw "$Label no escribio $OutExe" }
+          }
+
+          $b1 = Join-Path $bootDir "stage1\blood.exe"
+          $b2 = Join-Path $bootDir "stage2\blood.exe"
+          Invoke-Stage -Label "etapa1" -Compiler $b0 -Store (Join-Path $bootDir "store1") -OutExe $b1
+          Invoke-Stage -Label "etapa2" -Compiler $b1 -Store (Join-Path $bootDir "store2") -OutExe $b2
+
+          $h1 = (Get-FileHash -LiteralPath $b1 -Algorithm SHA256).Hash
+          $h2 = (Get-FileHash -LiteralPath $b2 -Algorithm SHA256).Hash
+          Write-Host "B1 sha256=$h1"
+          Write-Host "B2 sha256=$h2"
+          if ($h1 -ne $h2) { Write-Warning "B1 y B2 difieren; se usa B2. Una etapa 3 confirmaria el punto fijo." }
+
+          $dist = Join-Path $env:RUNNER_TEMP "blood-dist"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item -LiteralPath $b2 -Destination (Join-Path $dist "blood.exe")
+          $stdStore = Join-Path $dist "std-store"
+          Push-Location -LiteralPath $bootWs
+          try {
+            & $b2 build --std-store $stdStore
+            $rc = $LASTEXITCODE
+          } finally { Pop-Location }
+          if ($rc -ne 0) { throw "build --std-store fallo ($rc)" }
+
+          $ver = (& (Join-Path $dist "blood.exe") --version | Out-String).Trim()
+          Write-Host "Resultado: $ver"
+          "BLOOD_CPU usado: $($env:BLOOD_CPU)`n$ver`nB2 sha256: $h2`n" | Set-Content -LiteralPath (Join-Path $dist "BUILD-INFO.txt")
+
+      - name: Subir blood.exe y std-store
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-windows-x64-cpu-${{ inputs.cpu }}
+          path: ${{ runner.temp }}/blood-dist
+          if-no-files-found: error
+          retention-days: 30
