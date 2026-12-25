@@ -23,8 +23,6 @@ permissions:
 env:
   BLOOD_REPO: anomalyco/blood
   BLOOD_CPU: ${{ inputs.cpu }}
-  SEED_VERSION: "0.0.21"
-  SEED_SHA256: "14a9f40f751ad9c623b910f37febeb1b6077b25432b237b0650890751e27f664"
   LLVM_VERSION: "21.1.8"
   LLVM_WIN64_ARCHIVE: "clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
 
@@ -105,17 +103,51 @@ jobs:
           }
           $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Descargar y verificar el compilador Windows 0.0.21
+      - name: Descargar la ultima release estable del compilador Windows
         run: |
+          $headers = @{
+            Accept = "application/vnd.github+json"
+            "X-GitHub-Api-Version" = "2022-11-28"
+            "User-Agent" = "blood-win-experimental-workflow"
+          }
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:BLOOD_REPO)/releases/latest" -Headers $headers
+          if ($release.tag_name -notmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw "Tag inesperado en la ultima release: $($release.tag_name)"
+          }
+          $seedVersion = $release.tag_name.Substring(1)
+          $zipName = "blood-$seedVersion-windows-x86_64.zip"
+          $assets = @($release.assets | Where-Object { $_.name -ceq $zipName })
+          if ($assets.Count -ne 1) {
+            throw "La ultima release $($release.tag_name) no publica exactamente un $zipName"
+          }
+          $sumAssets = @($release.assets | Where-Object { $_.name -ceq "SHA256SUMS.txt" })
+          if ($sumAssets.Count -ne 1) {
+            throw "La ultima release $($release.tag_name) no publica exactamente un SHA256SUMS.txt"
+          }
+
           $seedDir = Join-Path $env:RUNNER_TEMP "blood-seed"
           New-Item -ItemType Directory -Force -Path $seedDir | Out-Null
-          $archive = Join-Path $seedDir "blood-$($env:SEED_VERSION)-windows-x86_64.zip"
-          $url = "https://github.com/$($env:BLOOD_REPO)/releases/download/v$($env:SEED_VERSION)/blood-$($env:SEED_VERSION)-windows-x86_64.zip"
-          curl.exe -fsSL --retry 3 --retry-delay 5 -o $archive $url
-          if ($LASTEXITCODE -ne 0) { throw "No se pudo descargar la release seed" }
+          $archive = Join-Path $seedDir $zipName
+          $checksums = Join-Path $seedDir "SHA256SUMS.txt"
+          $baseUrl = "https://github.com/$($env:BLOOD_REPO)/releases/download/$($release.tag_name)"
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $checksums "$baseUrl/SHA256SUMS.txt"
+          if ($LASTEXITCODE -ne 0) { throw "No se pudo descargar SHA256SUMS.txt de $($release.tag_name)" }
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $archive "$baseUrl/$zipName"
+          if ($LASTEXITCODE -ne 0) { throw "No se pudo descargar $zipName de $($release.tag_name)" }
+
+          $expectedHashes = @()
+          foreach ($line in Get-Content -LiteralPath $checksums) {
+            if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$' -and
+                [System.IO.Path]::GetFileName($Matches[2]) -ceq $zipName) {
+              $expectedHashes += $Matches[1].ToLowerInvariant()
+            }
+          }
+          if ($expectedHashes.Count -ne 1) {
+            throw "SHA256SUMS.txt no contiene un checksum unico para $zipName"
+          }
           $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -ne $env:SEED_SHA256) {
-            throw "SHA-256 inesperado para la release seed: $actual"
+          if ($actual -ne $expectedHashes[0]) {
+            throw "SHA-256 no coincide para $zipName (esperado $($expectedHashes[0]), obtenido $actual)"
           }
           Expand-Archive -LiteralPath $archive -DestinationPath $seedDir
           $seedExe = Join-Path $seedDir "bin\blood.exe"
@@ -124,10 +156,13 @@ jobs:
             throw "La release seed no contiene blood.exe o std-store"
           }
           $seedVersion = (& $seedExe --version | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0 -or $seedVersion -notmatch '\bblood 0\.0\.21\b') {
-            throw "La version de la seed no es 0.0.21: $seedVersion"
+          if ($LASTEXITCODE -ne 0) { throw "No se pudo iniciar el compilador seed: $seedVersion" }
+          $expectedVersion = $release.tag_name.Substring(1)
+          if ($seedVersion -notmatch ("\bblood " + [regex]::Escape($expectedVersion) + "\b")) {
+            throw "La release $($release.tag_name) contiene un compilador inesperado: $seedVersion"
           }
-          Write-Host "Compiler seed: $seedVersion"
+          Write-Host "Ultima release seed: $($release.tag_name) ($seedVersion)"
+          "SEED_VERSION=$expectedVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "BLOOD_SEED_EXE=$seedExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "BLOOD_STD_STORE=$seedStore" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "BLOOD_OBJ_CACHE=0" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
